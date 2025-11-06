@@ -116,16 +116,34 @@ public class MEInventoryUpdatePacket extends BasePacket {
                 KeyCounter networkStorage,
                 Set<AEKey> craftables,
                 KeyCounter requestables) {
+            // Apply filter while building the key set to reduce temporary allocations
             var keys = new HashSet<AEKey>();
-            keys.addAll(networkStorage.keySet());
-            keys.addAll(craftables);
-            keys.addAll(requestables.keySet());
+            
+            if (this.filter != null) {
+                // Filter-first optimization: only add keys that pass the filter
+                for (var key : networkStorage.keySet()) {
+                    if (this.filter.matches(key)) {
+                        keys.add(key);
+                    }
+                }
+                for (var key : craftables) {
+                    if (this.filter.matches(key)) {
+                        keys.add(key);
+                    }
+                }
+                for (var key : requestables.keySet()) {
+                    if (this.filter.matches(key)) {
+                        keys.add(key);
+                    }
+                }
+            } else {
+                // No filter, add all keys
+                keys.addAll(networkStorage.keySet());
+                keys.addAll(craftables);
+                keys.addAll(requestables.keySet());
+            }
 
             for (var key : keys) {
-                if (this.filter != null && !this.filter.matches(key)) {
-                    continue;
-                }
-
                 long serial = updateHelper.getOrAssignSerial(key);
                 add(new GridInventoryEntry(
                         serial,

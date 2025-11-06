@@ -138,6 +138,12 @@ public class EnergyService implements IEnergyService, IGridServiceProvider {
     private boolean publicHasPower = false;
     private boolean hasPower = true;
     private long ticksSinceHasPowerChange = 900;
+    
+    /**
+     * Hysteresis optimization: track ticks since last power check to avoid excessive simulations.
+     */
+    private int ticksSinceLastPowerCheck = 0;
+    private static final int POWER_CHECK_INTERVAL = 10; // Check every 10 ticks when power is stable
 
     private final PathingService pgc;
     private double lastStoredPower = -1;
@@ -237,15 +243,51 @@ public class EnergyService implements IEnergyService, IGridServiceProvider {
         this.tickDrainPerTick = 0;
         this.tickInjectionPerTick = 0;
 
-        // power information.
+        // power information with hysteresis optimization
         boolean currentlyHasPower = false;
-
+        
+        // Fast path: use hysteresis to avoid simulation when power state is obvious
+        // Only do expensive simulation every N ticks or when power state is uncertain
+        boolean needsSimulation = true;
+        
         if (this.drainPerTick > 0.0001) {
-            final double drained = this.extractAEPower(this.getIdlePowerUsage(), Actionable.MODULATE,
-                    PowerMultiplier.CONFIG);
-            currentlyHasPower = drained >= this.drainPerTick - 0.001;
+            // Check if we have enough stored power with a safety margin
+            double requiredPower = this.getIdlePowerUsage();
+            double availablePower = this.getStoredPower();
+            
+            // Hysteresis: if we clearly have enough power or clearly don't, skip simulation
+            if (availablePower > requiredPower * 2.0) {
+                // Plenty of power, skip simulation unless it's time for periodic check
+                if (this.ticksSinceLastPowerCheck < POWER_CHECK_INTERVAL) {
+                    currentlyHasPower = true;
+                    needsSimulation = false;
+                    this.ticksSinceLastPowerCheck++;
+                }
+            } else if (availablePower < requiredPower * 0.5) {
+                // Very low power, likely not enough
+                if (this.ticksSinceLastPowerCheck < POWER_CHECK_INTERVAL) {
+                    currentlyHasPower = false;
+                    needsSimulation = false;
+                    this.ticksSinceLastPowerCheck++;
+                }
+            }
+            
+            if (needsSimulation) {
+                this.ticksSinceLastPowerCheck = 0;
+                final double drained = this.extractAEPower(requiredPower, Actionable.MODULATE,
+                        PowerMultiplier.CONFIG);
+                currentlyHasPower = drained >= this.drainPerTick - 0.001;
+            }
         } else {
-            currentlyHasPower = this.extractAEPower(0.1, Actionable.SIMULATE, PowerMultiplier.CONFIG) > 0;
+            // Low drain scenario - use stored power check with occasional simulation
+            if (this.ticksSinceLastPowerCheck < POWER_CHECK_INTERVAL && this.getStoredPower() > 1.0) {
+                currentlyHasPower = true;
+                needsSimulation = false;
+                this.ticksSinceLastPowerCheck++;
+            } else {
+                this.ticksSinceLastPowerCheck = 0;
+                currentlyHasPower = this.extractAEPower(0.1, Actionable.SIMULATE, PowerMultiplier.CONFIG) > 0;
+            }
         }
 
         // ticks since change..

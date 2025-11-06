@@ -90,11 +90,19 @@ public class InterfaceLogic implements ICraftingRequester, IUpgradeableObject, I
      * the network is required while negative amounts mean moving to the network is required.
      */
     private final GenericStack[] plannedWork;
+    /**
+     * Track which slots are dirty and need plan recomputation to avoid recomputing all slots on every change.
+     */
+    private final boolean[] slotsDirty;
     private int priority;
     /**
      * Configures what and how much to stock in this inventory.
      */
     private final ConfigInventory config;
+    /**
+     * Tick when notifyNeighbors was last called to debounce neighbor notifications.
+     */
+    private long lastNeighborNotifyTick = -1;
     /**
      * True if the interface is configured to stock certain types of resources.
      */
@@ -121,6 +129,7 @@ public class InterfaceLogic implements ICraftingRequester, IUpgradeableObject, I
         this.craftingTracker = new MultiCraftingTracker(this, slots);
         this.cm.registerSetting(Settings.FUZZY_MODE, FuzzyMode.IGNORE_ALL);
         this.plannedWork = new GenericStack[slots];
+        this.slotsDirty = new boolean[slots];
 
         getConfig().useRegisteredCapacities();
         getStorage().useRegisteredCapacities();
@@ -137,6 +146,7 @@ public class InterfaceLogic implements ICraftingRequester, IUpgradeableObject, I
 
     private void readConfig() {
         this.hasConfig = !this.config.isEmpty();
+        markAllSlotsDirty();
         updatePlan();
         this.notifyNeighbors();
     }
@@ -204,6 +214,13 @@ public class InterfaceLogic implements ICraftingRequester, IUpgradeableObject, I
     }
 
     public void notifyNeighbors() {
+        // Debounce neighbor notifications to once per tick to avoid excessive wakeups
+        var currentTick = this.host.getBlockEntity().getLevel().getGameTime();
+        if (lastNeighborNotifyTick == currentTick) {
+            return; // Already notified this tick
+        }
+        lastNeighborNotifyTick = currentTick;
+        
         if (this.mainNode.isActive()) {
             this.mainNode.ifPresent((grid, node) -> {
                 grid.getTickManager().wakeDevice(node);
@@ -302,6 +319,7 @@ public class InterfaceLogic implements ICraftingRequester, IUpgradeableObject, I
         boolean changed = tryUsePlan(x, what, amount);
 
         if (changed) {
+            markSlotDirty(x);
             this.updatePlan(x);
         }
 
@@ -341,19 +359,46 @@ public class InterfaceLogic implements ICraftingRequester, IUpgradeableObject, I
      */
     private void updatePlan() {
         var hadWork = this.hasWorkToDo();
+        // Only recompute dirty slots to avoid unnecessary work
         for (int x = 0; x < this.config.size(); x++) {
-            this.updatePlan(x);
+            if (slotsDirty[x]) {
+                this.updatePlan(x);
+                slotsDirty[x] = false;
+            }
         }
         var hasWork = this.hasWorkToDo();
 
+        // Debounce alertDevice/sleepDevice calls with the neighbor notification throttling
         if (hadWork != hasWork) {
-            mainNode.ifPresent((grid, node) -> {
-                if (hasWork) {
-                    grid.getTickManager().alertDevice(node);
-                } else {
-                    grid.getTickManager().sleepDevice(node);
-                }
-            });
+            var currentTick = this.host.getBlockEntity().getLevel().getGameTime();
+            if (lastNeighborNotifyTick != currentTick) {
+                lastNeighborNotifyTick = currentTick;
+                mainNode.ifPresent((grid, node) -> {
+                    if (hasWork) {
+                        grid.getTickManager().alertDevice(node);
+                    } else {
+                        grid.getTickManager().sleepDevice(node);
+                    }
+                });
+            }
+        }
+    }
+    
+    /**
+     * Mark a slot as dirty for plan recomputation.
+     */
+    private void markSlotDirty(int slot) {
+        if (slot >= 0 && slot < slotsDirty.length) {
+            slotsDirty[slot] = true;
+        }
+    }
+    
+    /**
+     * Mark all slots as dirty for plan recomputation.
+     */
+    private void markAllSlotsDirty() {
+        for (int i = 0; i < slotsDirty.length; i++) {
+            slotsDirty[i] = true;
         }
     }
 
@@ -500,6 +545,7 @@ public class InterfaceLogic implements ICraftingRequester, IUpgradeableObject, I
 
     private void onConfigChanged() {
         this.host.saveChanges();
+        markAllSlotsDirty();
         updatePlan(); // update plan in case fuzzy mode changed
     }
 
@@ -512,16 +558,19 @@ public class InterfaceLogic implements ICraftingRequester, IUpgradeableObject, I
         }
 
         // Update plan in case fuzzy card was inserted or removed
+        markAllSlotsDirty();
         updatePlan();
     }
 
     private void onConfigRowChanged() {
         this.host.saveChanges();
+        markAllSlotsDirty();
         this.readConfig();
     }
 
     private void onStorageChanged() {
         this.host.saveChanges();
+        markAllSlotsDirty();
         this.updatePlan();
     }
 

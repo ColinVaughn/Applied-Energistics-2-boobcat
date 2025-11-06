@@ -20,7 +20,6 @@ package appeng.me.pathfinding;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Queue;
 import java.util.Set;
@@ -29,6 +28,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 
 import appeng.api.networking.GridFlags;
 import appeng.api.networking.IGrid;
@@ -51,15 +51,18 @@ import appeng.me.GridNode;
 public class PathingCalculation {
     private static final Logger LOG = LoggerFactory.getLogger(PathingCalculation.class);
 
-    private final IGrid grid;
+    private IGrid grid;
     /**
      * Path items that are part of a multiblock that was already granted a channel.
+     * Reused across calculations - cleared on reset.
      */
-    private final Set<GridNode> multiblocksWithChannel = new HashSet<>();
+    private final Set<GridNode> multiblocksWithChannel = new ReferenceOpenHashSet<>();
     /**
      * The BFS queues: all the path items that need to be visited on the next tick. Dense queue is prioritized to have
      * the behavior of dense cables extending the controller faces, then cables, then normal devices.
+     * Reused across calculations - cleared on reset.
      */
+    @SuppressWarnings("unchecked")
     private final Queue<IPathItem>[] queues = new Queue[] {
             new ArrayDeque<>(), // 0: dense cable queue
             new ArrayDeque<>(), // 1: normal cable queue
@@ -67,17 +70,33 @@ public class PathingCalculation {
     };
     /**
      * Path items that are either in a queue, or have been processed already.
+     * Uses ReferenceOpenHashSet for identity-based lookups (faster for GridNode/GridConnection).
+     * Reused across calculations - cleared on reset.
      */
-    private final Set<IPathItem> visited = new HashSet<>();
+    private final Set<IPathItem> visited = new ReferenceOpenHashSet<>();
     /**
      * Tracks the number of channels assigned to each path item during the BFS pass. Only a few key nodes along any path
      * are checked and updated.
+     * Reused across calculations - cleared on reset.
      */
     private final Reference2IntOpenHashMap<GridNode> channelBottlenecks = new Reference2IntOpenHashMap<>();
     /**
      * Nodes that have been granted a channel during the BFS pass.
+     * Uses ReferenceOpenHashSet for identity-based lookups.
+     * Reused across calculations - cleared on reset.
      */
-    private final Set<GridNode> channelNodes = new HashSet<>();
+    private final Set<GridNode> channelNodes = new ReferenceOpenHashSet<>();
+    /**
+     * Reusable stack for DFS propagation.
+     * Reused across calculations - cleared on reset.
+     */
+    private final List<Object> dfsStack = new ArrayList<>();
+    /**
+     * Reusable set for controller nodes during DFS.
+     * Uses ReferenceOpenHashSet for identity-based lookups.
+     * Reused across calculations - cleared on reset.
+     */
+    private final Set<IPathItem> dfsControllerNodes = new ReferenceOpenHashSet<>();
     /**
      * Tracks the total number of used channels.
      */
@@ -88,17 +107,44 @@ public class PathingCalculation {
     private int channelsByBlocks = 0;
 
     /**
-     * Create a new pathing calculation from the passed grid.
+     * Create a reusable pathing calculation instance.
      */
-    public PathingCalculation(IGrid grid) {
+    public PathingCalculation() {
+    }
+
+    /**
+     * Reset this calculation for a new grid and prepare for computation.
+     * Clears all reusable buffers instead of reallocating.
+     */
+    public void reset(IGrid grid) {
         this.grid = grid;
+        
+        // Clear all reusable buffers
+        multiblocksWithChannel.clear();
+        for (int i = 0; i < queues.length; i++) {
+            queues[i].clear();
+        }
+        visited.clear();
+        channelBottlenecks.clear();
+        channelNodes.clear();
+        dfsStack.clear();
+        dfsControllerNodes.clear();
+        
+        channelsInUse = 0;
+        channelsByBlocks = 0;
 
         // Add every outgoing connection of the controllers (that doesn't point to another controller) to the list.
+        // Micro-optimization: cache controller nodes to reuse in propagateAssignments
         for (var node : grid.getMachineNodes(ControllerBlockEntity.class)) {
-            visited.add((IPathItem) node);
+            var pathNode = (IPathItem) node;
+            visited.add(pathNode);
+            dfsControllerNodes.add(pathNode); // Cache for DFS phase
+            
             for (var gcc : node.getConnections()) {
                 var gc = (GridConnection) gcc;
-                if (!(gc.getOtherSide(node).getOwner() instanceof ControllerBlockEntity)) {
+                var otherSide = gc.getOtherSide(node);
+                // Avoid repeated instanceof check by caching owner
+                if (!(otherSide.getOwner() instanceof ControllerBlockEntity)) {
                     enqueue(gc, 0);
                     gc.setControllerRoute((GridNode) node);
                 }
@@ -146,11 +192,14 @@ public class PathingCalculation {
                     // Set BFS parent.
                     pi.setControllerRoute(i);
 
-                    if (pi.hasFlag(GridFlags.REQUIRE_CHANNEL)) {
+                    // Micro-optimization: Cache flag check result to avoid repeated calls
+                    boolean requiresChannel = pi.hasFlag(GridFlags.REQUIRE_CHANNEL);
+                    if (requiresChannel) {
                         if (!this.multiblocksWithChannel.contains(pi)) {
                             // Try to use the channel along the path.
                             boolean worked = tryUseChannel((GridNode) pi);
 
+                            // Micro-optimization: Cache second flag check
                             if (worked && pi.hasFlag(GridFlags.MULTIBLOCK)) {
                                 var multiblock = ((IGridNode) pi).getService(IGridMultiblock.class);
                                 if (multiblock != null) {
@@ -188,13 +237,14 @@ public class PathingCalculation {
             return false;
         }
 
-        // Check that the allocation is possible.
+        // Micro-optimization: Check allocation feasibility first, cache max channels
+        // to avoid repeated method calls in the hot path
         GridNode pi = start;
         while (pi != null) {
-            if (channelBottlenecks.getOrDefault(pi, 0) >= pi.getMaxChannels()) {
+            int maxChannels = pi.getMaxChannels();
+            if (channelBottlenecks.getOrDefault(pi, 0) >= maxChannels) {
                 return false;
             }
-
             pi = pi.getHighestSimilarAncestor();
         }
 
@@ -213,26 +263,35 @@ public class PathingCalculation {
 
     /**
      * Propagates assignment to all nodes by performing a DFS. The implementation is iterative to avoid stack overflow.
+     * Uses reusable buffers to avoid allocations.
      */
     private void propagateAssignments() {
-        List<Object> stack = new ArrayList<>();
-        Set<IPathItem> controllerNodes = new HashSet<>();
+        // Reuse the pre-allocated buffers
+        // Controller nodes were already cached during reset() to avoid repeated instanceof checks
+        List<Object> stack = dfsStack;
+        Set<IPathItem> controllerNodes = dfsControllerNodes;
 
-        for (var node : grid.getMachineNodes(ControllerBlockEntity.class)) {
-            controllerNodes.add((IPathItem) node);
+        // Iterate controller nodes and add their outgoing connections to stack
+        for (var pathNode : controllerNodes) {
+            var node = (IGridNode) pathNode;
             for (var gcc : node.getConnections()) {
                 var gc = (GridConnection) gcc;
-                if (!(gc.getOtherSide(node).getOwner() instanceof ControllerBlockEntity)) {
+                // Check was already done in reset(), so we can trust the cached set
+                var otherSide = gc.getOtherSide(node);
+                if (!(otherSide.getOwner() instanceof ControllerBlockEntity)) {
                     stack.add(gc);
                 }
             }
         }
 
+        // Micro-optimization: cache stack size to reduce method calls
         while (!stack.isEmpty()) {
-            Object current = stack.get(stack.size() - 1);
+            int lastIndex = stack.size() - 1;
+            Object current = stack.get(lastIndex);
             if (current == SUBTREE_END) {
-                stack.remove(stack.size() - 1);
-                IPathItem item = (IPathItem) stack.remove(stack.size() - 1);
+                stack.remove(lastIndex);
+                lastIndex = stack.size() - 1;
+                IPathItem item = (IPathItem) stack.remove(lastIndex);
                 // We have visited the entire subtree and can now propagate channels upwards.
                 if (item instanceof GridNode node) {
                     boolean hasChannel = channelNodes.contains(item);

@@ -27,9 +27,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableSet;
@@ -105,7 +107,23 @@ public class CraftingService implements ICraftingService, IGridServiceProvider {
             return crafting;
         };
 
-        CRAFTING_POOL = Executors.newCachedThreadPool(factory);
+        // Use a bounded thread pool to prevent thread explosion under load
+        // Core pool size: min(2, available processors) - reasonable default for crafting calculations
+        // Max pool size: same as core (no growth) to keep thread count stable
+        // Queue: bounded to 128 jobs to prevent unbounded memory growth
+        // Rejection policy: CallerRunsPolicy to apply back-pressure when queue is full
+        int poolSize = Math.min(2, Runtime.getRuntime().availableProcessors());
+        CRAFTING_POOL = new ThreadPoolExecutor(
+            poolSize, // core pool size
+            poolSize, // max pool size
+            60L, TimeUnit.SECONDS, // keep-alive time for idle threads
+            new LinkedBlockingQueue<>(128), // bounded queue
+            factory,
+            new ThreadPoolExecutor.CallerRunsPolicy() // run in caller thread when queue is full
+        );
+
+        // Allow core threads to time out to free resources when idle
+        ((ThreadPoolExecutor) CRAFTING_POOL).allowCoreThreadTimeOut(true);
 
         GridHelper.addGridServiceEventHandler(GridCraftingCpuChange.class, ICraftingService.class,
                 (service, event) -> {

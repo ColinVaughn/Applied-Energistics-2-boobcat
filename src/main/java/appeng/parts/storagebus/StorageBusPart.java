@@ -123,6 +123,9 @@ public class StorageBusPart extends UpgradeablePart
 
     private PendingUpdateStatus updateStatus = PendingUpdateStatus.FAST_UPDATE;
     private ITickingMonitor monitor = null;
+    
+    // Debounce external storage change notifications to once per tick
+    private long lastExternalChangeAlertTick = -1;
 
     public StorageBusPart(IPartItem<?> partItem) {
         super(partItem);
@@ -410,6 +413,13 @@ public class StorageBusPart extends UpgradeablePart
     }
 
     private void invalidateOnExternalStorageChange() {
+        // Debounce external change notifications to once per tick to avoid excessive alerts
+        var currentTick = getLevel().getGameTime();
+        if (lastExternalChangeAlertTick == currentTick) {
+            return; // Already alerted this tick
+        }
+        lastExternalChangeAlertTick = currentTick;
+        
         getMainNode().ifPresent((grid, node) -> {
             grid.getTickManager().alertDevice(node);
         });

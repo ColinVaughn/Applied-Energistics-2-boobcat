@@ -18,7 +18,6 @@
 
 package appeng.parts.automation;
 
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
 import org.jetbrains.annotations.NotNull;
@@ -138,9 +137,9 @@ public class ExportBusPart extends IOBusPart implements ICraftingRequester {
             var before = context.getOperationsRemaining();
 
             if (isUpgradedWith(AEItems.FUZZY_CARD)) {
-                // When fuzzy exporting, simply attempt export of all items in the set of fuzzy-equals keys
-                for (var fuzzyWhat : ImmutableList
-                        .copyOf(storageService.getCachedInventory().findFuzzy(what, fzMode))) {
+                // When fuzzy exporting, iterate the fuzzy matches directly without copying to avoid allocation
+                var fuzzyMatches = storageService.getCachedInventory().findFuzzy(what, fzMode);
+                for (var fuzzyWhat : fuzzyMatches) {
                     // The max amount exported is scaled by the key-space's transfer factor (think millibuckets vs.
                     // items)
                     var transferFactory = fuzzyWhat.getKey().getAmountPerOperation();

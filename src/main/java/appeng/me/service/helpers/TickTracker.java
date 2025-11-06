@@ -36,6 +36,10 @@ public class TickTracker implements Comparable<TickTracker> {
 
     private long lastTick;
     private int currentRate;
+    // Lazy-reschedule optimization: epoch to detect stale queue entries
+    private long rescheduleEpoch = 0;
+    // Flag to prevent duplicate queue entries during a single tick
+    private boolean queued = false;
 
     public TickTracker(TickingRequest req, IGridNode node, IGridTickable gt, long currentTick) {
         this.request = req;
@@ -114,5 +118,34 @@ public class TickTracker implements Comparable<TickTracker> {
 
     public LongSummaryStatistics getStatistics() {
         return statistics;
+    }
+
+    /**
+     * Increments the reschedule epoch to invalidate any currently queued entries.
+     * Used for lazy-reschedule optimization.
+     */
+    public void incrementEpoch() {
+        this.rescheduleEpoch++;
+    }
+
+    /**
+     * Gets the current reschedule epoch.
+     */
+    public long getRescheduleEpoch() {
+        return this.rescheduleEpoch;
+    }
+
+    /**
+     * Marks this tracker as queued.
+     */
+    public void setQueued(boolean queued) {
+        this.queued = queued;
+    }
+
+    /**
+     * Checks if this tracker is currently queued.
+     */
+    public boolean isQueued() {
+        return this.queued;
     }
 }

@@ -52,9 +52,14 @@ public class BlockTagsProvider extends IntrinsicHolderTagsProvider<Block> implem
     @Override
     protected void addTags(HolderLookup.Provider provider) {
         // Black- and whitelist tags
+        // Only bedrock is blacklisted by default to allow all modded blocks/entities to work with spatial storage.
+        // The forge:relocation_not_supported tag is intentionally NOT included as it's too broad and blocks
+        // many modded blocks that work perfectly fine with spatial storage's NBT-based movement system.
+        // Users can configure additional restrictions via:
+        //   - 'spatialio.blockTagsBlacklist' for block tags: ["forge:relocation_not_supported", "create:movable_empty_collider"]
+        //   - 'spatialio.blocksBlacklist' for specific blocks: ["minecraft:dirt", "minecraft:spawner"]
         tag(AETags.SPATIAL_BLACKLIST)
-                .add(Blocks.BEDROCK)
-                .addOptionalTag(ConventionTags.IMMOVABLE_BLOCKS.location());
+                .add(Blocks.BEDROCK);
         tag(AETags.ANNIHILATION_PLANE_BLOCK_BLACKLIST);
         tag(AETags.FACADE_BLOCK_WHITELIST)
                 .add(AEBlocks.QUARTZ_GLASS.block(), AEBlocks.QUARTZ_VIBRANT_GLASS.block())

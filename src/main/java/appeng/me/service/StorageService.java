@@ -78,9 +78,16 @@ public class StorageService implements IStorageService, IGridServiceProvider {
      * grid.
      */
     private final Map<IGridNode, StackWatcher<IStorageWatcherNode>> watchers = new IdentityHashMap<>();
+    
+    /**
+     * Track keys that changed this tick for incremental updates.
+     */
+    private boolean hasChangedKeysThisTick = false;
 
     public StorageService() {
         this.storage = new NetworkStorage();
+        // Enable delta tracking to support incremental cache updates
+        this.storage.enableDeltaTracking(() -> this.hasChangedKeysThisTick = true);
     }
 
     @Override
@@ -89,9 +96,14 @@ public class StorageService implements IStorageService, IGridServiceProvider {
             // lazily rebuild cache list
             cachedStacksNeedUpdate = true;
         } else {
-            // we need to rebuild the cache every tick to notify listeners
-            updateCachedStacks();
+            // Use delta tracking when available for incremental updates
+            if (hasChangedKeysThisTick) {
+                updateCachedStacksIncremental();
+            } else if (cachedStacksNeedUpdate) {
+                updateCachedStacks();
+            }
         }
+        hasChangedKeysThisTick = false;
     }
 
     private void updateCachedStacks() {
@@ -124,6 +136,46 @@ public class StorageService implements IStorageService, IGridServiceProvider {
         for (var entry : cachedAvailableStacks) {
             cachedAvailableAmounts.put(entry.getKey(), entry.getLongValue());
         }
+    }
+    
+    /**
+     * Incremental cache update: only rebuild and notify for keys that changed.
+     * This is more efficient than full rebuild when only a few keys changed.
+     */
+    private void updateCachedStacksIncremental() {
+        cachedStacksNeedUpdate = false;
+        
+        var changedKeys = storage.extractChangedKeys();
+        if (changedKeys == null || changedKeys.isEmpty()) {
+            return; // No changes, nothing to do
+        }
+        
+        // Update only the changed keys in the cache
+        // We need to query the actual storage to get current amounts
+        var tmpCounter = new KeyCounter();
+        storage.getAvailableStacks(tmpCounter);
+        
+        for (var key : changedKeys) {
+            var oldAmount = cachedAvailableAmounts.getLong(key);
+            var newAmount = tmpCounter.get(key);
+            
+            if (newAmount != oldAmount) {
+                // Update cache
+                if (newAmount > 0) {
+                    cachedAvailableStacks.set(key, newAmount);
+                    cachedAvailableAmounts.put(key, newAmount);
+                } else {
+                    cachedAvailableStacks.remove(key);
+                    cachedAvailableAmounts.removeLong(key);
+                }
+                
+                // Notify watchers
+                postWatcherUpdate(key, newAmount);
+            }
+        }
+        
+        // Clean up empty submaps
+        cachedAvailableStacks.removeEmptySubmaps();
     }
 
     private void postWatcherUpdate(AEKey what, long newAmount) {

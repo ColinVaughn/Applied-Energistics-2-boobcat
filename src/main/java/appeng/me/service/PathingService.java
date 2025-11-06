@@ -20,8 +20,13 @@ package appeng.me.service;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import org.jetbrains.annotations.Nullable;
+
+import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
+
+import net.minecraft.core.BlockPos;
 
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
@@ -65,7 +70,14 @@ public class PathingService implements IPathingService, IGridServiceProvider {
     private final Set<ControllerBlockEntity> controllers = new HashSet<>();
     private final Set<IGridNode> nodesNeedingChannels = new HashSet<>();
     private final Set<IGridNode> cannotCarryCompressedNodes = new HashSet<>();
+    // Optimization: Reusable set for ad-hoc channel calculation (identity-based)
+    private final Set<IGridNode> adHocIgnoreSet = new ReferenceOpenHashSet<>();
+    // Optimization: Cache controller positions to avoid redundant validation
+    @Nullable
+    private Set<BlockPos> lastControllerPositions = null;
     private final Grid grid;
+    // Reusable PathingCalculation to avoid allocating large buffers on every repath
+    private final PathingCalculation pathingCalculation = new PathingCalculation();
     private int channelsInUse = 0;
     private int channelsByBlocks = 0;
     private double channelPowerUsage = 0.0;
@@ -124,10 +136,11 @@ public class PathingService implements IPathingService, IGridServiceProvider {
                 this.channelsInUse = 0;
                 this.channelsByBlocks = 0;
             } else {
-                var calculation = new PathingCalculation(grid);
-                calculation.compute();
-                this.channelsInUse = calculation.getChannelsInUse();
-                this.channelsByBlocks = calculation.getChannelsByBlocks();
+                // Reuse the PathingCalculation instance to avoid allocating large buffers
+                pathingCalculation.reset(grid);
+                pathingCalculation.compute();
+                this.channelsInUse = pathingCalculation.getChannelsInUse();
+                this.channelsByBlocks = pathingCalculation.getChannelsByBlocks();
             }
 
             // check for achievements
@@ -210,6 +223,17 @@ public class PathingService implements IPathingService, IGridServiceProvider {
         this.recalculateControllerNextTick = false;
         final ControllerState old = this.controllerState;
 
+        // Optimization: Only recalculate if controller positions have changed
+        Set<BlockPos> currentPositions = controllers.stream()
+                .map(ControllerBlockEntity::getBlockPos)
+                .collect(Collectors.toSet());
+        
+        if (currentPositions.equals(lastControllerPositions)) {
+            // Positions unchanged, keep current state
+            return;
+        }
+        
+        lastControllerPositions = currentPositions;
         this.controllerState = ControllerValidator.calculateState(controllers);
 
         if (old != this.controllerState) {
@@ -223,13 +247,14 @@ public class PathingService implements IPathingService, IGridServiceProvider {
     }
 
     private int calculateAdHocChannels() {
-        var ignore = new HashSet<IGridNode>();
+        // Optimization: Reuse set instead of allocating new one per call
+        adHocIgnoreSet.clear();
 
         this.adHocNetworkError = null;
 
         int channels = 0;
         for (var node : this.nodesNeedingChannels) {
-            if (!ignore.contains(node)) {
+            if (!adHocIgnoreSet.contains(node)) {
                 // Prevent ad-hoc networks from being connected to the outside and inside node of P2P tunnels at the
                 // same time
                 // this effectively prevents the nesting of P2P-tunnels in ad-hoc networks.
@@ -247,7 +272,7 @@ public class PathingService implements IPathingService, IGridServiceProvider {
                     if (multiblock != null) {
                         var it = multiblock.getMultiblockNodes();
                         while (it.hasNext()) {
-                            ignore.add(it.next());
+                            adHocIgnoreSet.add(it.next());
                         }
                     }
                 }

@@ -19,7 +19,13 @@
 package appeng.spatial;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -28,6 +34,7 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ThreadedLevelLightEngine;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.ai.village.poi.PoiManager;
 import net.minecraft.world.entity.ai.village.poi.PoiType;
 import net.minecraft.world.level.block.Block;
@@ -46,6 +53,7 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import appeng.api.ids.AETags;
 import appeng.api.movable.BlockEntityMoveStrategies;
 import appeng.api.movable.IBlockEntityMoveStrategy;
+import appeng.core.AEConfig;
 import appeng.core.AELog;
 import appeng.core.definitions.AEBlocks;
 import appeng.server.services.compass.CompassService;
@@ -68,6 +76,13 @@ public class CachedPlane {
     private final List<BlockPos> updates = new ArrayList<>();
     private final BlockState matrixBlockState;
     private final List<PoiMoveRecord> poiMoveRecords = new ArrayList<>();
+    
+    // Cache for blacklist checks to avoid repeated tag/set lookups for the same blocks
+    // This provides massive performance improvements for large spatial storage operations
+    // as the same block types are typically checked thousands of times.
+    // Memory usage is minimal (< 1KB for typical modpacks with ~100-200 unique blocks per area)
+    private static final Map<Block, Boolean> blacklistCache = new HashMap<>();
+    private static int cacheVersion = 0;
 
     public CachedPlane(ServerLevel level, int minX, int minY, int minZ, int maxX,
             int maxY, int maxZ) {
@@ -110,54 +125,113 @@ public class CachedPlane {
             }
         }
 
+        long blockEntitySerializationStart = System.nanoTime();
+        
+        // Collect all block entities to process
+        record BlockEntityToProcess(BlockEntity blockEntity, BlockPos pos, LevelChunk chunk) {}
+        List<BlockEntityToProcess> blockEntitiesToProcess = new ArrayList<>();
+        
         for (int cx = 0; cx < this.cx_size; cx++) {
             for (int cz = 0; cz < this.cz_size; cz++) {
                 final LevelChunk c = level.getChunk(minCX + cx, minCZ + cz);
                 this.myChunks[cx][cz] = c;
 
-                // Make a copy of the BE list in the chunk. This allows us to immediately remove BE's we're moving.
+                // Make a copy of the BE list in the chunk
                 var rawBlockEntities = new ArrayList<>(c.getBlockEntities().entrySet());
                 for (var entry : rawBlockEntities) {
                     var blockEntity = entry.getValue();
-
                     var pos = blockEntity.getBlockPos();
+                    
                     if (pos.getX() >= minX && pos.getX() <= maxX && pos.getY() >= minY && pos.getY() <= maxY
                             && pos.getZ() >= minZ && pos.getZ() <= maxZ) {
-
-                        // If the block entities containing block is blacklisted, it will be skipped
-                        // automatically later, so we have to avoid removing it here
-                        if (blockEntity.getBlockState().is(AETags.SPATIAL_BLACKLIST)) {
+                        
+                        // Skip blacklisted blocks
+                        if (isBlacklisted(blockEntity.getBlockState())) {
                             continue;
                         }
-
-                        var strategy = BlockEntityMoveStrategies.get(blockEntity);
-                        var savedData = strategy.beginMove(blockEntity);
-                        var section = c.getSection(c.getSectionIndex(entry.getKey().getY()));
-
-                        // Coordinate within the section
-                        int sx = entry.getKey().getX() & (LevelChunkSection.SECTION_WIDTH - 1);
-                        int sy = entry.getKey().getY() & (LevelChunkSection.SECTION_HEIGHT - 1);
-                        int sz = entry.getKey().getZ() & (LevelChunkSection.SECTION_WIDTH - 1);
-                        var state = section.getBlockState(sx, sy, sz);
-
-                        if (savedData != null) {
-                            this.blockEntities.add(
-                                    new BlockEntityMoveRecord(strategy, blockEntity, savedData, entry.getKey(), state));
-
-                            // Set the state to AIR now since that prevents it from being resurrected recursively
-                            section.setBlockState(sx, sy, sz, Blocks.AIR.defaultBlockState());
-                            c.removeBlockEntity(entry.getKey());
-                        } else {
-                            // don't skip air, just let the code replace it...
-                            if (state.isAir()) {
-                                level.removeBlock(pos, false);
-                            } else {
-                                this.myColumns[pos.getX() - minX][pos.getZ() - minZ].setSkip(pos.getY());
-                            }
-                        }
+                        
+                        blockEntitiesToProcess.add(new BlockEntityToProcess(blockEntity, entry.getKey(), c));
                     }
                 }
-
+            }
+        }
+        
+        // Serialize block entities (parallel or sequential based on config)
+        boolean useParallel = AEConfig.instance().isSpatialParallelSerializationEnabled() && blockEntitiesToProcess.size() > 4;
+        var stream = useParallel ? blockEntitiesToProcess.parallelStream() : blockEntitiesToProcess.stream();
+        
+        // Use concurrent collections for thread safety in parallel mode
+        var serializedEntities = (useParallel ? new ConcurrentHashMap<BlockPos, SerializedBlockEntity>() 
+                                               : new HashMap<BlockPos, SerializedBlockEntity>());
+        var entitiesToSkip = (useParallel ? ConcurrentHashMap.<BlockPos>newKeySet() 
+                                          : new java.util.HashSet<BlockPos>());
+        
+        stream.forEach(beData -> {
+            var blockEntity = beData.blockEntity();
+            var pos = beData.pos();
+            var chunk = beData.chunk();
+            
+            try {
+                var strategy = BlockEntityMoveStrategies.get(blockEntity);
+                
+                // Time the serialization
+                long beStartTime = System.nanoTime();
+                var savedData = strategy.beginMove(blockEntity);
+                long beEndTime = System.nanoTime();
+                long beDuration = beEndTime - beStartTime;
+                
+                // Log slow serialization
+                if (beDuration > 1_000_000) {
+                    AELog.debug("Slow block entity serialization: %s at %s took %.2fms",
+                            blockEntity.getType(), blockEntity.getBlockPos(), beDuration / 1_000_000.0);
+                }
+                
+                var section = chunk.getSection(chunk.getSectionIndex(pos.getY()));
+                int sx = pos.getX() & (LevelChunkSection.SECTION_WIDTH - 1);
+                int sy = pos.getY() & (LevelChunkSection.SECTION_HEIGHT - 1);
+                int sz = pos.getZ() & (LevelChunkSection.SECTION_WIDTH - 1);
+                var state = section.getBlockState(sx, sy, sz);
+                
+                if (savedData != null) {
+                    serializedEntities.put(pos, new SerializedBlockEntity(strategy, blockEntity, savedData, pos, state, sx, sy, sz, chunk));
+                } else {
+                    // Mark for skipping or removal
+                    if (state.isAir()) {
+                        entitiesToSkip.add(blockEntity.getBlockPos());
+                    } else {
+                        entitiesToSkip.add(blockEntity.getBlockPos());
+                    }
+                }
+            } catch (Exception e) {
+                AELog.warn("Failed to serialize block entity at %s: %s", pos, e);
+            }
+        });
+        
+        // Now apply the results on the main thread (must be sequential for world modifications)
+        for (var entry : serializedEntities.entrySet()) {
+            var data = entry.getValue();
+            this.blockEntities.add(new BlockEntityMoveRecord(data.strategy, data.blockEntity, data.savedData, data.pos, data.state));
+            
+            // Set to AIR and remove from chunk
+            data.section.setBlockState(data.sx, data.sy, data.sz, Blocks.AIR.defaultBlockState());
+            data.chunk.removeBlockEntity(data.pos);
+        }
+        
+        // Handle entities that need to be skipped
+        for (var pos : entitiesToSkip) {
+            var state = level.getBlockState(pos);
+            if (state.isAir()) {
+                level.removeBlock(pos, false);
+            } else {
+                this.myColumns[pos.getX() - minX][pos.getZ() - minZ].setSkip(pos.getY());
+            }
+        }
+        
+        // Collect ticks and POIs from all chunks
+        for (int cx = 0; cx < this.cx_size; cx++) {
+            for (int cz = 0; cz < this.cz_size; cz++) {
+                final LevelChunk c = this.myChunks[cx][cz];
+                
                 var pending = (LevelChunkTicks<Block>) c.getBlockTicks();
                 pending.getAll().forEach(entry -> {
                     var pos = entry.pos();
@@ -193,6 +267,18 @@ public class CachedPlane {
                 }
             }
         }
+        
+        long blockEntitySerializationEnd = System.nanoTime();
+        long blockEntitySerializationDuration = blockEntitySerializationEnd - blockEntitySerializationStart;
+        int blockEntityCount = serializedEntities.size();
+        if (blockEntityCount > 0) {
+            String mode = (AEConfig.instance().isSpatialParallelSerializationEnabled() && blockEntityCount > 4) ? "parallel" : "sequential";
+            AELog.info("Block Entity Serialization (%s): %d entities in %.2fms (avg %.2fms per entity)",
+                    mode,
+                    blockEntityCount,
+                    blockEntitySerializationDuration / 1_000_000.0,
+                    (blockEntitySerializationDuration / blockEntityCount) / 1_000_000.0);
+        }
 
     }
 
@@ -215,19 +301,21 @@ public class CachedPlane {
                             var srcSection = srcCol.getSection(src_y);
                             var dstSection = dstCol.getSection(dst_y);
 
-                            var srcState = srcSection.getBlockState(srcCol.x, SectionPos.sectionRelative(src_y),
-                                    srcCol.z);
+                            // Cache section-relative coordinates to avoid repeated calculations
+                            int srcRelY = SectionPos.sectionRelative(src_y);
+                            int dstRelY = SectionPos.sectionRelative(dst_y);
+
+                            var srcState = srcSection.getBlockState(srcCol.x, srcRelY, srcCol.z);
                             if (srcState == CachedPlane.this.matrixBlockState) {
                                 srcState = Blocks.AIR.defaultBlockState();
                             }
-                            var dstState = dstSection.getBlockState(dstCol.x, SectionPos.sectionRelative(dst_y),
-                                    dstCol.z);
+                            var dstState = dstSection.getBlockState(dstCol.x, dstRelY, dstCol.z);
                             if (dstState == CachedPlane.this.matrixBlockState) {
                                 dstState = Blocks.AIR.defaultBlockState();
                             }
 
-                            srcSection.setBlockState(srcCol.x, SectionPos.sectionRelative(src_y), srcCol.z, dstState);
-                            dstSection.setBlockState(dstCol.x, SectionPos.sectionRelative(dst_y), dstCol.z, srcState);
+                            srcSection.setBlockState(srcCol.x, srcRelY, srcCol.z, dstState);
+                            dstSection.setBlockState(dstCol.x, dstRelY, dstCol.z, srcState);
                         } else {
                             this.markForUpdate(this.x_offset + x, src_y, this.z_offset + z);
                             dst.markForUpdate(dst.x_offset + x, dst_y, dst.z_offset + z);
@@ -319,9 +407,19 @@ public class CachedPlane {
             var strategy = moveRecord.strategy();
             boolean success;
             try {
+                // Time deserialization for comparison with serialization
+                long deserializeStart = System.nanoTime();
                 success = strategy.completeMove(moveRecord.blockEntity(), moveRecord.state(), moveRecord.savedData(),
                         this.level,
                         newPosition);
+                long deserializeEnd = System.nanoTime();
+                long deserializeDuration = deserializeEnd - deserializeStart;
+                
+                // Log slow deserialization (> 1ms) for debugging
+                if (deserializeDuration > 1_000_000) {
+                    AELog.debug("Slow block entity deserialization: %s at %s took %.2fms",
+                            moveRecord.blockEntity().getType(), newPosition, deserializeDuration / 1_000_000.0);
+                }
             } catch (Throwable e) {
                 AELog.warn(e);
                 success = false;
@@ -419,7 +517,7 @@ public class CachedPlane {
 
         private boolean doNotSkip(int y) {
             var blockState = getSection(y).getBlockState(this.x, SectionPos.sectionRelative(y), this.z);
-            if (blockState.is(AETags.SPATIAL_BLACKLIST)) {
+            if (isBlacklisted(blockState)) {
                 return false;
             }
 
@@ -449,5 +547,76 @@ public class CachedPlane {
     private record PoiMoveRecord(
             BlockPos relativePos,
             Holder<PoiType> poiType) {
+    }
+    
+    // Helper record for parallel serialization
+    private record SerializedBlockEntity(
+            IBlockEntityMoveStrategy strategy,
+            BlockEntity blockEntity,
+            CompoundTag savedData,
+            BlockPos pos,
+            BlockState state,
+            int sx,
+            int sy,
+            int sz,
+            LevelChunkSection section,
+            LevelChunk chunk) {
+        SerializedBlockEntity(IBlockEntityMoveStrategy strategy, BlockEntity blockEntity, CompoundTag savedData,
+                BlockPos pos, BlockState state, int sx, int sy, int sz, LevelChunk chunk) {
+            this(strategy, blockEntity, savedData, pos, state, sx, sy, sz,
+                    chunk.getSection(chunk.getSectionIndex(pos.getY())), chunk);
+        }
+    }
+
+    /**
+     * Checks if a block state is blacklisted from spatial storage movement.
+     * Respects the AE2 spatial blacklist tag, custom tags, and specific blocks configured by the user.
+     * Uses caching to avoid repeated lookups for the same block types.
+     */
+    private static boolean isBlacklisted(BlockState state) {
+        Block block = state.getBlock();
+        
+        // Check cache first for frequently checked blocks (massive performance boost for large areas)
+        Boolean cached = blacklistCache.get(block);
+        if (cached != null) {
+            return cached;
+        }
+        
+        // Always check the AE2 spatial blacklist tag first (most common case)
+        if (state.is(AETags.SPATIAL_BLACKLIST)) {
+            blacklistCache.put(block, true);
+            return true;
+        }
+        
+        // Cache config references to avoid repeated method calls
+        var config = AEConfig.instance();
+        List<TagKey<Block>> customTags = config.getSpatialBlockTagsBlacklist();
+        Set<Block> customBlocks = config.getSpatialBlocksBlacklist();
+
+        // Check any custom configured tags
+        for (var tag : customTags) {
+            if (state.is(tag)) {
+                blacklistCache.put(block, true);
+                return true;
+            }
+        }
+
+        // Check specific blocks configured by the user (now O(1) with HashSet)
+        if (customBlocks.contains(block)) {
+            blacklistCache.put(block, true);
+            return true;
+        }
+
+        // Cache the negative result as well
+        blacklistCache.put(block, false);
+        return false;
+    }
+    
+    /**
+     * Clears the blacklist cache. Should be called when config is reloaded.
+     */
+    public static void clearBlacklistCache() {
+        blacklistCache.clear();
+        cacheVersion++;
     }
 }

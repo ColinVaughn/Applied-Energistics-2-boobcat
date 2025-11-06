@@ -44,7 +44,8 @@ public class GridConnection implements IGridConnection, IPathItem {
      * Finalized version of {@link #usedChannels} once pathing is done.
      */
     private int lastUsedChannels = 0;
-    private Object visitorIterationNumber = null;
+    // Optimization: Changed from Object to long for visitor epoch tracking
+    private long visitorIterationNumber = -1;
     /**
      * Note that in grids with a controller, following this side will always lead down the closest path towards the
      * controller.
@@ -155,7 +156,9 @@ public class GridConnection implements IGridConnection, IPathItem {
 
     @Override
     public Iterable<IPathItem> getPossibleOptions() {
-        return ImmutableList.of(this.a(), this.b());
+        // Optimization: Return array-backed list instead of immutable copy.
+        // Safe as array is not exposed and nodes are not modified during pathfinding.
+        return java.util.Arrays.asList(this.sideA, this.sideB);
     }
 
     @Override
@@ -187,11 +190,11 @@ public class GridConnection implements IGridConnection, IPathItem {
         }
     }
 
-    Object getVisitorIterationNumber() {
+    long getVisitorIterationNumber() {
         return this.visitorIterationNumber;
     }
 
-    void setVisitorIterationNumber(Object visitorIterationNumber) {
+    void setVisitorIterationNumber(long visitorIterationNumber) {
         this.visitorIterationNumber = visitorIterationNumber;
     }
 

@@ -41,8 +41,16 @@ public final class AETags {
 
     /**
      * Contains blocks that are blacklisted from being moved in and out of spatial storage.
+     * By default, only bedrock is blacklisted. All modded blocks and entities work with spatial storage by default.
      * <p/>
      * To blacklist block entities from being moved, you need to add the hosting block to this tag.
+     * Mod developers can add specific blocks to this tag if they need to prevent spatial storage movement.
+     * <p/>
+     * Additionally, users can configure runtime blacklists:
+     * <ul>
+     * <li>'spatialio.blockTagsBlacklist' - List of block tags: ["forge:relocation_not_supported", "create:movable_empty_collider"]</li>
+     * <li>'spatialio.blocksBlacklist' - List of specific blocks: ["minecraft:dirt", "minecraft:spawner", "modid:special_block"]</li>
+     * </ul>
      */
     public static final TagKey<Block> SPATIAL_BLACKLIST = blockTag("ae2:blacklisted/spatial");
 

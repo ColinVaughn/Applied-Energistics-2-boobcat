@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ClassToInstanceMap;
@@ -67,6 +68,40 @@ import appeng.me.pathfinding.IPathItem;
 
 public class GridNode implements IGridNode, IPathItem {
     private static final Logger LOGGER = LogUtils.getLogger();
+    // Optimization: Use AtomicLong for visitor epoch instead of allocating new Objects
+    private static final AtomicLong VISITOR_EPOCH = new AtomicLong(0);
+    
+    // Optimization: Thread-local pool for traversal deques to eliminate allocations
+    private static final ThreadLocal<DequePool> TRAVERSAL_POOL = ThreadLocal.withInitial(DequePool::new);
+    
+    /**
+     * Pool of reusable deques for graph traversal to avoid allocation overhead.
+     * We need two deques for nodes to swap between current and next level in BFS.
+     */
+    private static class DequePool {
+        private final Deque<GridNode> nodeDeque1 = new ArrayDeque<>();
+        private final Deque<GridNode> nodeDeque2 = new ArrayDeque<>();
+        private final Deque<IGridConnection> connDeque = new ArrayDeque<>();
+        private boolean useDeque1 = true;
+        
+        Deque<GridNode> borrowNodeDeque() {
+            // Swap between two deques to avoid clearing while iterating
+            if (useDeque1) {
+                useDeque1 = false;
+                nodeDeque1.clear();
+                return nodeDeque1;
+            } else {
+                useDeque1 = true;
+                nodeDeque2.clear();
+                return nodeDeque2;
+            }
+        }
+        
+        Deque<IGridConnection> borrowConnDeque() {
+            connDeque.clear();
+            return connDeque;
+        }
+    }
     private final ServerLevel level;
     /**
      * This is the logical host of the node, which could be any object. In many cases this will be a block entity or
@@ -92,7 +127,8 @@ public class GridNode implements IGridNode, IPathItem {
     private AEColor gridColor = AEColor.TRANSPARENT;
     private int owningPlayerId = -1;
     private Grid myGrid;
-    private Object visitorIterationNumber = null;
+    // Optimization: Changed from Object to long for visitor epoch tracking
+    private long visitorIterationNumber = -1;
     /**
      * Will be modified during pathing and should not be exposed outside of that purpose.
      */
@@ -194,7 +230,38 @@ public class GridNode implements IGridNode, IPathItem {
             return;
         }
 
-        var gsd = new GridSplitDetector(this.getInternalGrid().getPivot());
+        // Optimization: Fast-path checks before expensive BFS
+        // Most grid disconnects don't result in splits, so check common cases first
+        
+        // If we have no connections, we definitely need a new grid
+        if (connections.isEmpty()) {
+            var gp = new GridPropagator(Grid.create(this));
+            this.beginVisit(gp);
+            return;
+        }
+        
+        Grid myGrid = this.getInternalGrid();
+        IGridNode pivot = myGrid.getPivot();
+        
+        // Fast path 1: Check if we're directly connected to the pivot
+        for (var conn : connections) {
+            if (conn.getOtherSide(this) == pivot) {
+                return; // Direct connection to pivot, no split
+            }
+        }
+        
+        // Fast path 2: Check if we're directly connected to any controller
+        // This handles the common case where we're adjacent to a controller
+        // and avoids BFS for most nodes in controller-based networks
+        for (var conn : connections) {
+            var other = conn.getOtherSide(this);
+            if (other.getOwner() instanceof ControllerBlockEntity) {
+                return; // Connected to a controller, guaranteed in grid
+            }
+        }
+        
+        // Full BFS to check connectivity to pivot
+        var gsd = new GridSplitDetector(pivot);
         this.beginVisit(gsd);
         if (!gsd.isPivotFound()) {
             var gp = new GridPropagator(Grid.create(this));
@@ -212,15 +279,18 @@ public class GridNode implements IGridNode, IPathItem {
 
     @Override
     public void beginVisit(IGridVisitor g) {
-        final Object tracker = new Object();
+        // Optimization: Use AtomicLong counter instead of allocating new Object
+        final long tracker = VISITOR_EPOCH.incrementAndGet();
 
-        Deque<GridNode> nextRun = new ArrayDeque<>();
+        // Optimization: Borrow deques from thread-local pool instead of allocating
+        DequePool pool = TRAVERSAL_POOL.get();
+        Deque<GridNode> nextRun = pool.borrowNodeDeque();
         nextRun.add(this);
 
         this.visitorIterationNumber = tracker;
 
         if (g instanceof IGridConnectionVisitor gcv) {
-            final Deque<IGridConnection> nextConn = new ArrayDeque<>();
+            final Deque<IGridConnection> nextConn = pool.borrowConnDeque();
 
             while (!nextRun.isEmpty()) {
                 while (!nextConn.isEmpty()) {
@@ -228,7 +298,7 @@ public class GridNode implements IGridNode, IPathItem {
                 }
 
                 final Iterable<GridNode> thisRun = nextRun;
-                nextRun = new ArrayDeque<>();
+                nextRun = pool.borrowNodeDeque();
 
                 for (GridNode n : thisRun) {
                     n.visitorConnection(tracker, g, nextRun, nextConn);
@@ -237,7 +307,7 @@ public class GridNode implements IGridNode, IPathItem {
         } else {
             while (!nextRun.isEmpty()) {
                 var thisRun = nextRun;
-                nextRun = new ArrayDeque<>();
+                nextRun = pool.borrowNodeDeque();
 
                 for (var n : thisRun) {
                     n.visitorNode(tracker, g, nextRun);
@@ -533,7 +603,7 @@ public class GridNode implements IGridNode, IPathItem {
     protected void findInWorldConnections() {
     }
 
-    private void visitorConnection(Object tracker, IGridVisitor g, Deque<GridNode> nextRun,
+    private void visitorConnection(long tracker, IGridVisitor g, Deque<GridNode> nextRun,
             Deque<IGridConnection> nextConnections) {
         if (g.visitNode(this)) {
             for (IGridConnection gc : this.getConnections()) {
@@ -556,7 +626,7 @@ public class GridNode implements IGridNode, IPathItem {
         }
     }
 
-    private void visitorNode(Object tracker, IGridVisitor g, Deque<GridNode> nextRun) {
+    private void visitorNode(long tracker, IGridVisitor g, Deque<GridNode> nextRun) {
         if (g.visitNode(this)) {
             for (var gc : this.getConnections()) {
                 var gn = (GridNode) gc.getOtherSide(this);
@@ -654,7 +724,9 @@ public class GridNode implements IGridNode, IPathItem {
 
     @Override
     public Iterable<IPathItem> getPossibleOptions() {
-        return ImmutableList.copyOf(this.connections);
+        // Optimization: Return direct reference instead of copying.
+        // Safe during pathfinding as connections are not modified during traversal.
+        return (Iterable<IPathItem>) (Iterable<?>) this.connections;
     }
 
     public int propagateChannelsUpwards(boolean consumesChannel) {

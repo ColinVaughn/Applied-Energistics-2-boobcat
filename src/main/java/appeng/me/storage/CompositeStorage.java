@@ -1,5 +1,6 @@
 package appeng.me.storage;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
@@ -23,6 +24,9 @@ public class CompositeStorage implements MEStorage, ITickingMonitor {
     private Map<AEKeyType, MEStorage> storages;
 
     private boolean forceCacheRebuild = true;
+    
+    // Track which key types have changed to avoid rebuilding all sub-storages
+    private final Map<AEKeyType, Boolean> changedByType = new HashMap<>();
 
     public CompositeStorage(Map<AEKeyType, MEStorage> storages) {
         this.storages = storages;
@@ -46,6 +50,7 @@ public class CompositeStorage implements MEStorage, ITickingMonitor {
 
         if (inserted > 0 && mode == Actionable.MODULATE) {
             forceCacheRebuild = true;
+            changedByType.put(what.getType(), true);
         }
 
         return inserted;
@@ -58,6 +63,7 @@ public class CompositeStorage implements MEStorage, ITickingMonitor {
 
         if (extracted > 0 && mode == Actionable.MODULATE) {
             forceCacheRebuild = true;
+            changedByType.put(what.getType(), true);
         }
 
         return extracted;
@@ -84,8 +90,15 @@ public class CompositeStorage implements MEStorage, ITickingMonitor {
 
     @Override
     public TickRateModulation onTick() {
+        // Early exit if nothing changed and no forced rebuild
+        if (!forceCacheRebuild && changedByType.isEmpty()) {
+            return TickRateModulation.SLOWER;
+        }
+        
         forceCacheRebuild = false;
         boolean changed = this.cache.update();
+        changedByType.clear();
+        
         if (changed) {
             return TickRateModulation.URGENT;
         } else {
@@ -95,9 +108,10 @@ public class CompositeStorage implements MEStorage, ITickingMonitor {
 
     @Override
     public void getAvailableStacks(KeyCounter out) {
-        if (forceCacheRebuild) {
+        if (forceCacheRebuild || !changedByType.isEmpty()) {
             forceCacheRebuild = false;
             cache.update();
+            changedByType.clear();
         }
         this.cache.getAvailableKeys(out);
     }
@@ -105,6 +119,8 @@ public class CompositeStorage implements MEStorage, ITickingMonitor {
     private class InventoryCache {
         private KeyCounter frontBuffer = new KeyCounter();
         private KeyCounter backBuffer = new KeyCounter();
+        // Track per-type caches to allow partial updates
+        private final Map<AEKeyType, KeyCounter> typeBuffers = new HashMap<>();
 
         public boolean update() {
             // Flip back & front buffer and start building a new list
@@ -113,9 +129,36 @@ public class CompositeStorage implements MEStorage, ITickingMonitor {
             frontBuffer = tmp;
             frontBuffer.reset();
 
-            // Rebuild the front buffer
-            for (var storage : storages.values()) {
-                storage.getAvailableStacks(frontBuffer);
+            // Rebuild the front buffer - only update changed key types if not forcing full rebuild
+            if (forceCacheRebuild || changedByType.isEmpty()) {
+                // Full rebuild: clear all type buffers and rebuild from scratch
+                typeBuffers.clear();
+                for (var entry : storages.entrySet()) {
+                    var typeBuffer = new KeyCounter();
+                    entry.getValue().getAvailableStacks(typeBuffer);
+                    typeBuffers.put(entry.getKey(), typeBuffer);
+                    frontBuffer.addAll(typeBuffer);
+                }
+            } else {
+                // Partial update: only rebuild changed types
+                // First, add unchanged types from cache
+                for (var entry : typeBuffers.entrySet()) {
+                    if (!changedByType.containsKey(entry.getKey())) {
+                        frontBuffer.addAll(entry.getValue());
+                    }
+                }
+                // Then rebuild changed types
+                for (var changedType : changedByType.keySet()) {
+                    var storage = storages.get(changedType);
+                    if (storage != null) {
+                        var typeBuffer = new KeyCounter();
+                        storage.getAvailableStacks(typeBuffer);
+                        typeBuffers.put(changedType, typeBuffer);
+                        frontBuffer.addAll(typeBuffer);
+                    } else {
+                        typeBuffers.remove(changedType);
+                    }
+                }
             }
 
             boolean changed = false;

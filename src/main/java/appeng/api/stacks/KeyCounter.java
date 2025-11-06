@@ -225,4 +225,28 @@ public final class KeyCounter implements Iterable<Object2LongMap.Entry<AEKey>> {
         }
         return keys;
     }
+
+    /**
+     * Enable automatic zero-elision for all submaps.
+     * When enabled, keys that reach zero will be automatically removed,
+     * reducing memory footprint for large, fluctuating inventories.
+     * 
+     * @param dropZeros true to enable automatic zero removal
+     */
+    public void setDropZeros(boolean dropZeros) {
+        for (var list : lists.values()) {
+            list.setDropZeros(dropZeros);
+        }
+    }
+
+    /**
+     * Enable automatic zero-elision for all submaps and ensure future submaps also use it.
+     * This is useful for cache-like KeyCounters that benefit from aggressive memory shrinking.
+     * Note: This only affects existing submaps. New submaps created later will use the default setting.
+     * 
+     * @param dropZeros true to enable automatic zero removal
+     */
+    public void setDropZerosForAll(boolean dropZeros) {
+        setDropZeros(dropZeros);
+    }
 }

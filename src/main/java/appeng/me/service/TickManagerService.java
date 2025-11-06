@@ -100,6 +100,7 @@ public class TickManagerService implements ITickManager, IGridServiceProvider {
 
     private void tickQueue(PriorityQueue<TickTracker> queue) {
         TickTracker tt;
+        long ttEpoch;
 
         while (!queue.isEmpty()) {
             // Peek and stop once it reaches a TickTracker running at a later tick
@@ -111,6 +112,22 @@ public class TickManagerService implements ITickManager, IGridServiceProvider {
             if (queue.poll() != tt) {
                 throw new IllegalStateException();
             }
+
+            // Lazy-reschedule: capture epoch before processing, mark as not queued
+            ttEpoch = tt.getRescheduleEpoch();
+            tt.setQueued(false);
+
+            // Skip stale entries (epoch changed since this entry was added)
+            var currentEpoch = tt.getRescheduleEpoch();
+            if (ttEpoch != currentEpoch) {
+                // Stale entry, skip and check if we need to re-queue with new epoch
+                if (this.awake.containsKey(tt.getNode()) && !tt.isQueued()) {
+                    queue.add(tt);
+                    tt.setQueued(true);
+                }
+                continue;
+            }
+
             var diff = (int) (this.currentTick - tt.getLastTick());
             currentlyTicking = tt.getNode();
             TickRateModulation mod;
@@ -140,6 +157,7 @@ public class TickManagerService implements ITickManager, IGridServiceProvider {
                 if (this.awake.containsKey(tt.getNode())) {
                     // Queue already known, no need to use addToQueue() to resolve it again.
                     queue.add(tt);
+                    tt.setQueued(true);
                 }
             }
         }
@@ -152,9 +170,11 @@ public class TickManagerService implements ITickManager, IGridServiceProvider {
             this.alertable.remove(gridNode);
             this.sleeping.remove(gridNode);
 
-            // Also remove the tracker from the queue to not tick it again.
+            // Lazy-reschedule: invalidate any queued entries by incrementing epoch
             var tt = this.awake.remove(gridNode);
-            this.removeFromQueue(gridNode, tt);
+            if (tt != null) {
+                tt.incrementEpoch();
+            }
         }
     }
 
@@ -206,8 +226,11 @@ public class TickManagerService implements ITickManager, IGridServiceProvider {
         // configure sort.
         tt.setTickOnNextTick();
 
-        // prevent dupes and tick build up.
-        this.updateQueuePosition(node, tt);
+        // Lazy-reschedule: invalidate old entries and add new one if not already queued
+        tt.incrementEpoch();
+        if (!tt.isQueued()) {
+            this.addToQueue(node, tt);
+        }
 
         return true;
     }
@@ -226,7 +249,8 @@ public class TickManagerService implements ITickManager, IGridServiceProvider {
         if (tracker != null) {
             tracker.setCurrentRate(tracker.getRequest().maxTickRate());
             sleeping.put(node, tracker);
-            removeFromQueue(node, tracker);
+            // Lazy-reschedule: invalidate queued entries by incrementing epoch
+            tracker.incrementEpoch();
             return true;
         }
 
@@ -247,7 +271,11 @@ public class TickManagerService implements ITickManager, IGridServiceProvider {
             final TickTracker tt = this.sleeping.get(node);
             this.sleeping.remove(node);
             this.awake.put(node, tt);
-            this.updateQueuePosition(node, tt);
+            // Lazy-reschedule: invalidate old entries and add new one if not already queued
+            tt.incrementEpoch();
+            if (!tt.isQueued()) {
+                this.addToQueue(node, tt);
+            }
 
             return true;
         }
@@ -324,24 +352,12 @@ public class TickManagerService implements ITickManager, IGridServiceProvider {
     private void addToQueue(IGridNode node, TickTracker tt) {
         var queue = getQueue(node.getLevel());
         queue.add(tt);
+        tt.setQueued(true);
     }
 
-    private void removeFromQueue(IGridNode node, TickTracker tt) {
-        var level = node.getLevel();
-        var queue = getQueue(level);
-        queue.remove(tt);
-
-        // Make sure we don't cleanup a queue we are iterating over,
-        // as something might be added to it later even if it's empty now.
-        if (currentlyTickingQueue != queue && queue.isEmpty()) {
-            this.upcomingTicks.remove(level);
-        }
-    }
-
-    private void updateQueuePosition(IGridNode node, TickTracker tt) {
-        this.removeFromQueue(node, tt);
-        this.addToQueue(node, tt);
-    }
+    // Lazy-reschedule: removeFromQueue and updateQueuePosition are no longer needed.
+    // We invalidate entries using epoch and allow the queue to contain stale entries
+    // which are skipped during polling.
 
     /**
      * Helper method to handle exceptions and report them without polluting the queue loop.

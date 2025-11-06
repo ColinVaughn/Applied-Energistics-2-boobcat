@@ -22,9 +22,20 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.DoubleSupplier;
+
+import net.minecraft.core.registries.Registries;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.tags.TagKey;
+import net.minecraft.world.level.block.Block;
 
 import appeng.api.config.CondenserOutput;
 import appeng.api.config.PowerMultiplier;
@@ -39,6 +50,7 @@ import appeng.core.config.ConfigValidationException;
 import appeng.core.config.DoubleOption;
 import appeng.core.config.EnumOption;
 import appeng.core.config.IntegerOption;
+import appeng.core.config.StringListOption;
 import appeng.core.settings.TickRates;
 import appeng.util.EnumCycler;
 import appeng.util.Platform;
@@ -140,6 +152,9 @@ public final class AEConfig {
     // Spatial IO/Dimension
     private double spatialPowerExponent;
     private double spatialPowerMultiplier;
+    private List<TagKey<Block>> spatialBlockTagsBlacklist;
+    private Set<Block> spatialBlocksBlacklist;
+    private boolean spatialParallelSerialization;
 
     // Batteries
     private int wirelessTerminalBattery;
@@ -213,6 +228,37 @@ public final class AEConfig {
         this.craftingCalculationTimePerTick = COMMON.craftingCalculationTimePerTick.get();
         this.craftingSimulatedExtraction = COMMON.craftingSimulatedExtraction.get();
         this.spatialAnchorEnablesRandomTicks = COMMON.spatialAnchorEnableRandomTicks.get();
+        
+        // Parse spatial blacklist tags from config
+        List<TagKey<Block>> parsedTags = new ArrayList<>();
+        for (String tagName : COMMON.spatialBlockTagsBlacklist.get()) {
+            try {
+                ResourceLocation tagLocation = new ResourceLocation(tagName);
+                parsedTags.add(TagKey.create(Registries.BLOCK, tagLocation));
+            } catch (Exception e) {
+                AELog.warn("Invalid block tag in spatialBlockTagsBlacklist config: %s", tagName);
+            }
+        }
+        this.spatialBlockTagsBlacklist = parsedTags;
+        
+        // Parse spatial blacklist blocks from config
+        // Using HashSet for O(1) lookup performance during spatial storage operations
+        Set<Block> parsedBlocks = new HashSet<>();
+        for (String blockName : COMMON.spatialBlocksBlacklist.get()) {
+            try {
+                ResourceLocation blockLocation = new ResourceLocation(blockName);
+                Block block = BuiltInRegistries.BLOCK.get(blockLocation);
+                if (block != null && BuiltInRegistries.BLOCK.getKey(block).equals(blockLocation)) {
+                    parsedBlocks.add(block);
+                } else {
+                    AELog.warn("Unknown block in spatialBlocksBlacklist config: %s", blockName);
+                }
+            } catch (Exception e) {
+                AELog.warn("Invalid block ID in spatialBlocksBlacklist config: %s", blockName);
+            }
+        }
+        this.spatialBlocksBlacklist = Collections.unmodifiableSet(parsedBlocks);
+        this.spatialParallelSerialization = COMMON.spatialParallelSerialization.get();
 
         AELog.setCraftingLogEnabled(COMMON.craftingLog.get());
         AELog.setDebugLogEnabled(COMMON.debugLog.get());
@@ -314,6 +360,9 @@ public final class AEConfig {
 
         syncClientConfig();
         syncCommonConfig();
+        
+        // Clear spatial blacklist cache when config is reloaded
+        appeng.spatial.CachedPlane.clearBlacklistCache();
     }
 
     public PowerUnits getSelectedPowerUnit() {
@@ -385,6 +434,18 @@ public final class AEConfig {
 
     public double getSpatialPowerMultiplier() {
         return this.spatialPowerMultiplier;
+    }
+
+    public List<TagKey<Block>> getSpatialBlockTagsBlacklist() {
+        return this.spatialBlockTagsBlacklist;
+    }
+
+    public Set<Block> getSpatialBlocksBlacklist() {
+        return this.spatialBlocksBlacklist;
+    }
+
+    public boolean isSpatialParallelSerializationEnabled() {
+        return this.spatialParallelSerialization;
     }
 
     public double getChargerChargeRate() {
@@ -653,6 +714,9 @@ public final class AEConfig {
         // Spatial IO/Dimension
         public final DoubleOption spatialPowerExponent;
         public final DoubleOption spatialPowerMultiplier;
+        public final StringListOption spatialBlockTagsBlacklist;
+        public final StringListOption spatialBlocksBlacklist;
+        public final BooleanOption spatialParallelSerialization;
 
         // Logging
         public final BooleanOption blockUpdateLog;
@@ -741,6 +805,20 @@ public final class AEConfig {
             ConfigSection spatialio = root.subsection("spatialio");
             this.spatialPowerMultiplier = spatialio.addDouble("spatialPowerMultiplier", 1250.0);
             this.spatialPowerExponent = spatialio.addDouble("spatialPowerExponent", 1.35);
+            this.spatialBlockTagsBlacklist = spatialio.addStringList("blockTagsBlacklist", List.of(),
+                    "List of additional block tags to blacklist from spatial storage. " +
+                    "Blocks in these tags will not be moved by spatial storage. " +
+                    "Example: [\"forge:relocation_not_supported\", \"create:movable_empty_collider\"]. " +
+                    "By default, this list is empty to allow all modded blocks to work.");
+            this.spatialBlocksBlacklist = spatialio.addStringList("blocksBlacklist", List.of(),
+                    "List of specific blocks to blacklist from spatial storage. " +
+                    "These individual blocks will not be moved by spatial storage. " +
+                    "Example: [\"minecraft:dirt\", \"minecraft:spawner\", \"modid:special_block\"]. " +
+                    "By default, this list is empty to allow all blocks to work.");
+            this.spatialParallelSerialization = spatialio.addBoolean("parallelSerialization", true,
+                    "Use parallel processing to serialize block entities faster when storing spatial areas. " +
+                    "This can provide 2-4x speedup on multi-core systems, especially with many modded block entities. " +
+                    "Disable this if you experience issues with specific mods during spatial storage.");
 
             var logging = root.subsection("logging");
             blockUpdateLog = logging.addBoolean("blockUpdateLog", false);

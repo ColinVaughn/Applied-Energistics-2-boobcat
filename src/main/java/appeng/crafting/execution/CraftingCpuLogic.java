@@ -74,6 +74,10 @@ public class CraftingCpuLogic {
      * True if the CPU is currently trying to clear its inventory but is not able to.
      */
     private boolean cantStoreItems = false;
+    
+    // Reusable KeyCounter instances to avoid allocations in executeCrafting hot path
+    private final KeyCounter reusableExpectedOutputs = new KeyCounter();
+    private final KeyCounter reusableExpectedContainerItems = new KeyCounter();
 
     private long lastModifiedOnTick = TickHandler.instance().getCurrentTick();
 
@@ -189,12 +193,13 @@ public class CraftingCpuLogic {
             }
 
             var details = task.getKey();
-            var expectedOutputs = new KeyCounter();
-            var expectedContainerItems = new KeyCounter();
+            // Reuse KeyCounter instances instead of allocating new ones
+            reusableExpectedOutputs.reset();
+            reusableExpectedContainerItems.reset();
             // Contains the inputs for the pattern.
             @Nullable
             var craftingContainer = CraftingCpuHelper.extractPatternInputs(
-                    details, inventory, level, expectedOutputs, expectedContainerItems);
+                    details, inventory, level, reusableExpectedOutputs, reusableExpectedContainerItems);
 
             // Try to push to each provider.
             for (var provider : craftingService.getProviders(details)) {
@@ -213,11 +218,11 @@ public class CraftingCpuLogic {
                     energyService.extractAEPower(patternPower, Actionable.MODULATE, PowerMultiplier.CONFIG);
                     pushedPatterns++;
 
-                    for (var expectedOutput : expectedOutputs) {
+                    for (var expectedOutput : reusableExpectedOutputs) {
                         job.waitingFor.insert(expectedOutput.getKey(), expectedOutput.getLongValue(),
                                 Actionable.MODULATE);
                     }
-                    for (var expectedContainerItem : expectedContainerItems) {
+                    for (var expectedContainerItem : reusableExpectedContainerItems) {
                         job.waitingFor.insert(expectedContainerItem.getKey(), expectedContainerItem.getLongValue(),
                                 Actionable.MODULATE);
                         job.timeTracker.addMaxItems(expectedContainerItem.getLongValue(),
@@ -236,11 +241,11 @@ public class CraftingCpuLogic {
                         break taskLoop;
                     }
 
-                    // Prepare next inputs.
-                    expectedOutputs.reset();
-                    expectedContainerItems.reset();
+                    // Prepare next inputs - reuse the same KeyCounter instances
+                    reusableExpectedOutputs.reset();
+                    reusableExpectedContainerItems.reset();
                     craftingContainer = CraftingCpuHelper.extractPatternInputs(details, inventory,
-                            level, expectedOutputs, expectedContainerItems);
+                            level, reusableExpectedOutputs, reusableExpectedContainerItems);
                 }
             }
 

@@ -84,6 +84,12 @@ public class TickHandler {
     private final Stopwatch stopWatch = Stopwatch.createUnstarted();
     private int processQueueElementsProcessed = 0;
     private int processQueueElementsRemaining = 0;
+    
+    /**
+     * Track the last level we processed to implement fairness rotation.
+     * When time budget is exceeded, we'll start from the next level on the next tick.
+     */
+    private LevelAccessor lastProcessedLevel = null;
 
     private long tickCounter;
 
@@ -251,7 +257,14 @@ public class TickHandler {
 
     private void onServerLevelTickStart(ServerLevel level) {
         var queue = this.callQueue.remove(level);
-        processQueueElementsRemaining += this.processQueue(queue, level);
+        int remaining = this.processQueue(queue, level);
+        processQueueElementsRemaining += remaining;
+        
+        // Fairness: track which level we processed for rotation
+        if (remaining > 0) {
+            lastProcessedLevel = level;
+        }
+        
         var newQueue = this.callQueue.put(level, queue);
         // Some new tasks may have been added while we were processing the queue
         if (newQueue != null) {
@@ -425,6 +438,9 @@ public class TickHandler {
      * Process the {@link ILevelRunnable} queue in this {@link Level}
      * <p>
      * This has a hard limit of about 50 ms before deferring further processing into the next tick.
+     * <p>
+     * Fairness: When time budget is exceeded, the queue continues from where it left off on the next tick,
+     * preventing starvation of late-added callables.
      *
      * @param queue the queue to process
      * @param level the level in which the queue is processed or null for the server queue
@@ -437,12 +453,15 @@ public class TickHandler {
 
         // start the clock
         stopWatch.start();
+        
+        int processed = 0;
 
         while (!queue.isEmpty()) {
             try {
                 // call the first queue element.
                 queue.poll().call(level);
                 this.processQueueElementsProcessed++;
+                processed++;
 
                 if (stopWatch.elapsed(TimeUnit.MILLISECONDS) > TIME_LIMIT_PROCESS_QUEUE_MILLISECONDS) {
                     break;

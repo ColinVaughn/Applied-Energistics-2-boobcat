@@ -20,8 +20,10 @@ package appeng.me.storage;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.NavigableMap;
+import java.util.Set;
 import java.util.TreeMap;
 
 import com.google.common.base.Preconditions;
@@ -54,9 +56,49 @@ public class NetworkStorage implements MEStorage {
     // Is only non-null if something is queued
     @Nullable
     private List<QueuedOperation> queuedOperations;
+    
+    /**
+     * Delta tracking: keys that changed this tick (for incremental cache updates).
+     * Null when no delta listener is registered.
+     */
+    @Nullable
+    private Set<AEKey> changedKeysThisTick;
+    
+    /**
+     * Listener for delta notifications. Called when keys change.
+     */
+    @Nullable
+    private Runnable deltaListener;
 
     public NetworkStorage() {
         this.priorityInventory = new TreeMap<>(PRIORITY_SORTER);
+    }
+    
+    /**
+     * Enable delta tracking for incremental cache updates.
+     * When enabled, all insert/extract/mount/unmount operations will track which keys changed.
+     * 
+     * @param listener called when deltas need to be processed
+     */
+    public void enableDeltaTracking(Runnable listener) {
+        this.deltaListener = listener;
+        if (this.changedKeysThisTick == null) {
+            this.changedKeysThisTick = new HashSet<>();
+        }
+    }
+    
+    /**
+     * Get and clear the set of keys that changed this tick.
+     * Returns null if delta tracking is not enabled.
+     */
+    @Nullable
+    public Set<AEKey> extractChangedKeys() {
+        if (changedKeysThisTick == null || changedKeysThisTick.isEmpty()) {
+            return null;
+        }
+        var result = new HashSet<>(changedKeysThisTick);
+        changedKeysThisTick.clear();
+        return result;
     }
 
     public void mount(int priority, MEStorage inventory) {
@@ -68,6 +110,17 @@ public class NetworkStorage implements MEStorage {
         } else {
             this.priorityInventory.computeIfAbsent(priority, k -> new ArrayList<>())
                     .add(inventory);
+            // Mark all keys in the mounted inventory as changed
+            if (changedKeysThisTick != null) {
+                var tmpCounter = new KeyCounter();
+                inventory.getAvailableStacks(tmpCounter);
+                for (var entry : tmpCounter) {
+                    changedKeysThisTick.add(entry.getKey());
+                }
+                if (deltaListener != null && !tmpCounter.isEmpty()) {
+                    deltaListener.run();
+                }
+            }
         }
     }
 
@@ -78,6 +131,18 @@ public class NetworkStorage implements MEStorage {
             }
             queuedOperations.add(new UnmountOperation(inventory));
         } else {
+            // Mark all keys in the unmounted inventory as changed
+            if (changedKeysThisTick != null) {
+                var tmpCounter = new KeyCounter();
+                inventory.getAvailableStacks(tmpCounter);
+                for (var entry : tmpCounter) {
+                    changedKeysThisTick.add(entry.getKey());
+                }
+                if (deltaListener != null && !tmpCounter.isEmpty()) {
+                    deltaListener.run();
+                }
+            }
+            
             var prioIt = this.priorityInventory.entrySet().iterator();
             while (prioIt.hasNext()) {
                 var prioEntry = prioIt.next();
@@ -99,6 +164,10 @@ public class NetworkStorage implements MEStorage {
 
         mountsInUse = true;
         try {
+            // Track this key as changed for delta updates
+            if (changedKeysThisTick != null && type == Actionable.MODULATE) {
+                changedKeysThisTick.add(what);
+            }
             for (var invList : this.priorityInventory.values()) {
                 secondPassInventories.clear();
 
@@ -138,6 +207,11 @@ public class NetworkStorage implements MEStorage {
         }
 
         flushQueuedOperations();
+        
+        // Notify delta listener if something was inserted
+        if (changedKeysThisTick != null && type == Actionable.MODULATE && amount - remaining > 0 && deltaListener != null) {
+            deltaListener.run();
+        }
 
         return amount - remaining;
     }
@@ -179,6 +253,10 @@ public class NetworkStorage implements MEStorage {
 
         mountsInUse = true;
         try {
+            // Track this key as changed for delta updates
+            if (changedKeysThisTick != null && mode == Actionable.MODULATE) {
+                changedKeysThisTick.add(what);
+            }
             for (var invList : this.priorityInventory.descendingMap().values()) {
                 var ii = invList.iterator();
                 while (ii.hasNext() && extracted < amount) {
@@ -196,6 +274,11 @@ public class NetworkStorage implements MEStorage {
         }
 
         flushQueuedOperations();
+        
+        // Notify delta listener if something was extracted
+        if (changedKeysThisTick != null && mode == Actionable.MODULATE && extracted > 0 && deltaListener != null) {
+            deltaListener.run();
+        }
 
         return extracted;
     }
